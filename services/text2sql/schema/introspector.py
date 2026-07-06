@@ -74,8 +74,6 @@ def infer_schema_from_duckdb(conn, table_name):
     """
     ).fetchall()
 
-    print("FK RESULT:", fk_result)
-
     foreign_keys = {}
     for row in fk_result:
 
