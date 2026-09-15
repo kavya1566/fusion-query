@@ -12,6 +12,7 @@
 # on every run. Committing them causes constant spurious diffs.
 __pycache__/
 *.py[cod]
+*.pyc
 *$py.class
 
 # MyPy type-checker cache
@@ -38,7 +39,8 @@ test-results/
 
 # ── 4. Build & Distribution Artifacts ────────────────────────────────────────
 # setuptools / pip / build generate these when packaging.
-# Not applicable to a Streamlit app, but included defensively.
+# Node dependencies & builds
+node_modules/
 dist/
 build/
 *.egg-info/
@@ -68,6 +70,7 @@ virtualenv/
 # (b) overwrite another user's local index on pull,
 # (c) potentially expose the content of uploaded documents.
 qdrant_data/
+qdrant_storage/
 
 
 # ── 7. User-Uploaded Files ────────────────────────────────────────────────────
@@ -76,6 +79,7 @@ qdrant_data/
 # They may also carry copyright restrictions (e.g. technical manuals).
 # Each developer/deployment will have their own documents.
 uploads/
+temp_uploads/
 
 
 # ── 8. Streamlit Runtime Files ────────────────────────────────────────────────
