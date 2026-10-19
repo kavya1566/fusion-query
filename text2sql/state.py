@@ -3,8 +3,11 @@ from typing import TypedDict, List, Optional, Any
 class SQLState(TypedDict):
     # Inputs & Pipeline Controls
     user_query: str
-    is_sql_intent: bool
+    is_sql_intent: Optional[bool]
     retry_count: int
+    duckdb_conn: Optional[Any]
+    sql_database: Optional[Any]
+    db: Optional[Any]
     
     # Execution Artifacts
     query_plan: Optional[str]

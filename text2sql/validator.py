@@ -3,7 +3,7 @@ from typing import Tuple, Optional
 import sqlglot
 from sqlglot import exp
 
-def validate_sql(sql_query: str, schema_info: str, dialect: str = "sqlite") -> Tuple[bool, Optional[str]]:
+def validate_sql(sql_query: str, schema_info: str, dialect: str = "duckdb") -> Tuple[bool, Optional[str]]:
     """Validates SQL syntax and checks if referenced tables exist in schema_info."""
     if not sql_query or not sql_query.strip():
         return False, "Generated SQL is empty."
@@ -14,8 +14,8 @@ def validate_sql(sql_query: str, schema_info: str, dialect: str = "sqlite") -> T
     except Exception as e:
         return False, f"SQL Syntax Error: {str(e)}"
 
-    # 2. Extract defined tables from DDL in schema_info
-    defined_tables = set(re.findall(r"CREATE TABLE (\w+)", schema_info, re.IGNORECASE))
+    # 2. Extract defined tables from DDL in schema_info (handling optional quotes)
+    defined_tables = set(re.findall(r"CREATE TABLE\s+[\"`]?(\w+)[\"`]?", schema_info, re.IGNORECASE))
 
     # 3. Extract referenced tables from the generated SQL query
     referenced_tables = {

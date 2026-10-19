@@ -17,36 +17,23 @@ OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "qwen2.5:7b")
 llm_text = ChatOllama(model=OLLAMA_MODEL, temperature=0)
 llm_json = ChatOllama(model=OLLAMA_MODEL, temperature=0, format="json")
 
-class IntentDecision(BaseModel):
-    is_sql_query: bool = Field(
-        description="True if request requires querying relational DB or structured SQL data. False for general chat/conversational requests."
-    )
+def _resolve_db(state: SQLState):
+    """Retrieves session-isolated database connection from state, falling back to retriever_instance."""
+    return state.get("duckdb_conn") or state.get("sql_database") or state.get("db") or retriever_instance.db
 
-parser = JsonOutputParser(pydantic_object=IntentDecision)
-
-def intent_classifier_node(state: SQLState) -> dict:
-    prompt = ChatPromptTemplate.from_template(
-        "Analyze the following user query and determine if it requires querying a SQL database:\n"
-        "User Request: '{user_query}'\n\n"
-        "{format_instructions}"
-    )
-    chain = prompt | llm_json | parser
-    try:
-        decision = chain.invoke({
-            "user_query": state["user_query"],
-            "format_instructions": parser.get_format_instructions()
-        })
-        is_sql = decision.get("is_sql_query", False)
-    except Exception as e:
-        print(f"[Warning] Intent Classifier Error: {e}")
-        is_sql = False
-    return {"is_sql_intent": is_sql}
+def _detect_dialect(state: SQLState, db) -> str:
+    """Detects whether active database is DuckDB or SQLite."""
+    if state.get("duckdb_conn") or "duckdb" in str(getattr(db, "_engine", "")).lower():
+        return "DuckDB"
+    return "SQLite"
 
 def table_retriever_node(state: SQLState) -> dict:
-    schema_data = retriever_instance.get_relevant_schema(state["user_query"])
+    db = _resolve_db(state)
+    schema_data = retriever_instance.get_relevant_schema(state["user_query"], db=db)
     return {
         "retrieved_tables": schema_data["retrieved_tables"],
-        "schema_info": schema_data["schema_info"]
+        "schema_info": schema_data["schema_info"],
+        "is_sql_intent": True
     }
 
 def query_planner_node(state: SQLState) -> dict:
@@ -54,7 +41,8 @@ def query_planner_node(state: SQLState) -> dict:
     
     schema_info = state.get("schema_info")
     if not schema_info:
-        schema_data = retriever_instance.get_relevant_schema(state["user_query"])
+        db = _resolve_db(state)
+        schema_data = retriever_instance.get_relevant_schema(state["user_query"], db=db)
         schema_info = schema_data["schema_info"]
         
     schema_context = f"\n\nAvailable Database Schema:\n{schema_info}\n"
@@ -66,12 +54,15 @@ def query_planner_node(state: SQLState) -> dict:
             f"\n\nCRITICAL FIX REQUIRED (Attempt #{current_retry}):\n"
             f"Your previous plan generated invalid SQL: {state.get('generated_sql')}\n"
             f"Error details: {error_detail}\n"
-            f"Ensure you ONLY use existing tables and column names defined in the schema above."
+            f"Ensure you ONLY use existing tables and column names defined in the schema above. Do NOT assume or invent new tables."
         )
 
     prompt = ChatPromptTemplate.from_template(
         "You are a SQL Architect. Create a logical step-by-step execution plan to answer any database or structured data questions in this user query: '{user_query}'.{schema_context}{feedback}\n"
-        "Focus strictly on metrics, aggregations, or facts stored in the relational database schema. Ignore any non-database document or policy questions. Rely strictly on existing database schema tables and columns."
+        "CRITICAL RULES:\n"
+        "1. Focus strictly on metrics, aggregations, or facts stored in the relational database schema.\n"
+        "2. If the user query contains non-database questions (e.g. policies, return windows, rules), completely ignore and discard them.\n"
+        "3. Rely strictly and ONLY on existing database schema tables and columns. Do NOT invent new tables."
     )
     chain = prompt | llm_text
     res = chain.invoke({
@@ -87,14 +78,21 @@ def query_planner_node(state: SQLState) -> dict:
     }
 
 def sql_generator_node(state: SQLState) -> dict:
+    db = _resolve_db(state)
+    dialect = _detect_dialect(state, db)
+    
     prompt = ChatPromptTemplate.from_template(
-        "You are a SQL expert. Generate a single valid SQL query for SQLite based on:\n\n"
+        "You are a SQL expert. Generate a single valid SQL query for {dialect} based on:\n\n"
         "Plan:\n{plan}\n\n"
         "Database Schema:\n{schema}\n\n"
-        "Return ONLY the executable SQL query inside a markdown code block ```sql ... ```."
+        "CRITICAL RULES:\n"
+        "1. Query ONLY the tables and columns explicitly defined in the Database Schema above.\n"
+        "2. NEVER invent or assume tables that are not in the schema.\n"
+        "3. Return ONLY a single executable SQL query inside a markdown code block ```sql ... ```."
     )
     chain = prompt | llm_text
     res = chain.invoke({
+        "dialect": dialect,
         "plan": state["query_plan"],
         "schema": state["schema_info"]
     })
@@ -106,19 +104,22 @@ def sql_generator_node(state: SQLState) -> dict:
     return {"generated_sql": clean_sql}
 
 def sql_validator_node(state: SQLState) -> dict:
-    """Validates generated SQL against syntax and schema using sqlglot."""
+    """Validates generated SQL against syntax and schema using sqlglot with dialect awareness."""
+    db = _resolve_db(state)
+    dialect = _detect_dialect(state, db).lower()
     is_valid, error_msg = validate_sql(
         sql_query=state.get("generated_sql", ""),
         schema_info=state.get("schema_info", ""),
-        dialect="sqlite"
+        dialect=dialect
     )
     return {"sql_error": error_msg}
 
 def query_executor_node(state: SQLState) -> dict:
-    """Executes validated SQL against the database."""
+    """Executes validated SQL against the session-isolated database."""
     sql = state.get("generated_sql", "")
+    db = _resolve_db(state)
     try:
-        query_result = retriever_instance.db.run(sql)
+        query_result = db.run(sql)
         print(f"[Query Executor] Result: {query_result}")
         return {
             "query_result": query_result,

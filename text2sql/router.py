@@ -1,11 +1,5 @@
 from text2sql.state import SQLState
 
-def route_intent(state: SQLState) -> str:
-    """Routes to 'query_planner' if SQL intent is detected, otherwise routes to 'exit'."""
-    if state.get("is_sql_intent"):
-        return "query_planner"
-    return "exit"
-
 def route_sql_validation(state: SQLState) -> str:
     """Routes to query_executor if valid, back to query_planner if invalid and retries remain, else exit."""
     if state.get("sql_error") is None:

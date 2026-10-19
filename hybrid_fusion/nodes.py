@@ -1,5 +1,6 @@
+import concurrent.futures
 import os
-from typing import Literal
+from typing import Literal, Tuple
 from pydantic import BaseModel, Field
 try:
     from langchain_ollama import ChatOllama
@@ -9,10 +10,8 @@ except ImportError:
 from langchain_core.prompts import ChatPromptTemplate
 from langchain_core.output_parsers import JsonOutputParser
 from hybrid_fusion.state import MasterState
-from ingestion.dynamic_sql_ingest import create_dynamic_duckdb
-from ingestion.dynamic_rag_ingest import create_dynamic_vectorstore
+from ingestion.registry import session_store_registry
 from text2sql.graph import build_text2sql_graph
-from text2sql.retriever import retriever_instance
 from rag.graph import build_rag_graph
 
 OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "qwen2.5:7b")
@@ -27,60 +26,132 @@ class MasterIntent(BaseModel):
 
 intent_parser = JsonOutputParser(pydantic_object=MasterIntent)
 
-def master_ingestion_node(state: MasterState) -> dict:
-    """Dynamically ingests user-uploaded files into DuckDB (SQL) and Qdrant (RAG)."""
-    session_id = state.get("session_id", "default_session")
-    sql_files = state.get("sql_files", [])
-    rag_files = state.get("rag_files", [])
-    
-    sql_db = None
-    if sql_files:
-        sql_db = create_dynamic_duckdb(sql_files)
-        # Update retriever_instance database reference so text2sql uses DuckDB
-        retriever_instance.db = sql_db
-        
-    vectorstore = None
-    if rag_files:
-        vectorstore = create_dynamic_vectorstore(rag_files, session_id=session_id)
-        
-    return {
-        "sql_database": sql_db,
-        "vectorstore": vectorstore
-    }
+from hybrid_fusion.decomposer import (
+    HybridDecomposition,
+    decomposition_parser,
+    decompose_hybrid_query,
+    apply_decomposition_guards,
+    DECOMPOSER_SYSTEM_PROMPT,
+)
 
-def master_classifier_node(state: MasterState) -> dict:
-    """Classifies user_query intent into SQL, RAG, HYBRID, or CHAT."""
-    prompt = ChatPromptTemplate.from_template(
-        "You are a master intent classification assistant.\n"
-        "Analyze the user query and classify it into exactly one of these intents:\n"
-        "- SQL: Asks for numeric calculations, structured data aggregations, counts, prices, or table listings.\n"
-        "- RAG: Asks for qualitative explanations, text summaries, policies, descriptions, or document rules.\n"
-        "- HYBRID: Asks for BOTH database calculations/table facts AND document explanations/policies.\n"
-        "- CHAT: General conversational greeting or non-data questions.\n\n"
-        "User Query: '{user_query}'\n\n"
-        "{format_instructions}"
-    )
+import re
+
+CLASSIFIER_SYSTEM_PROMPT = """You are a master intent classification assistant. Analyze the user query and classify it into exactly ONE of the following intents:
+
+1. HYBRID (Priority for compound questions):
+- Select HYBRID if the user query asks for BOTH:
+  a) Structured database facts, metrics, records, counts, totals, or data calculations, AND
+  b) Qualitative document rules, policies, terms, guidelines, definitions, allowances, caps, or requirements.
+- IMPORTANT: When a query contains compound clauses joined by conjunctions (such as 'and', 'also', 'as well as') combining a data calculation with a policy, rule, limit, or requirement, you MUST classify it as HYBRID.
+- Note: Inquiries about what is allowed, permitted, required, thresholds, or rule limits are DOCUMENT/POLICY requests. When paired with a database lookup, the intent is HYBRID.
+
+2. SQL:
+- Select SQL ONLY if the query asks purely for structured table data, records, rows, counts, sums, or numeric calculations, with NO qualitative document or policy component.
+
+3. RAG:
+- Select RAG ONLY if the query asks purely for text explanations, document policies, guidelines, rules, definitions, or procedures, with NO structured table data lookup.
+
+4. CHAT:
+- Select CHAT for general conversational greetings, small talk, or non-data interactions.
+
+CRITICAL INSTRUCTIONS:
+- Always examine the ENTIRE query, including secondary clauses after conjunctions.
+- Do NOT ignore the second clause of compound queries.
+- Do NOT confuse policy caps or rule limits (what is allowed or required) with SQL aggregations."""
+
+def disambiguate_compound_intent(query: str, classified_intent: str) -> str:
+    """
+    Zero-shot, domain-agnostic fallback guard:
+    If the query has compound conjunctions joining a database metric question with a document/rule question,
+    ensure intent is HYBRID.
+    """
+    if classified_intent == "HYBRID":
+        return "HYBRID"
+
+    q_lower = query.lower()
+    has_conjunction = bool(re.search(r"\b(and|as well as|also|along with)\b", q_lower))
+    if not has_conjunction:
+        return classified_intent
+
+    has_db_indicator = bool(re.search(r"\b(how many|total|count|sum|average|records|rows|list all|show all|were any|how much)\b", q_lower))
+    has_doc_indicator = bool(re.search(r"\b(policy|documentation|document|rule|rules|allowed|permitted|threshold|forfeiture|guideline|guidelines|requirement|requirements|eligibility|definition)\b", q_lower))
+
+    if has_db_indicator and has_doc_indicator:
+        print(f"[Master Classifier Guard] Disambiguated compound query from '{classified_intent}' to 'HYBRID' (detected both DB metrics and document rules).")
+        return "HYBRID"
+
+    return classified_intent
+
+def classify_query_node(state: MasterState) -> dict:
+    """Classifies user_query intent into SQL, RAG, HYBRID, or CHAT before ingestion."""
+    user_query = state.get("user_query", "")
+    prompt = ChatPromptTemplate.from_messages([
+        ("system", CLASSIFIER_SYSTEM_PROMPT),
+        ("human", "User Query: '{user_query}'\n\n{format_instructions}")
+    ])
     chain = prompt | llm_json | intent_parser
     try:
         res = chain.invoke({
-            "user_query": state["user_query"],
+            "user_query": user_query,
             "format_instructions": intent_parser.get_format_instructions()
         })
-        intent = res.get("intent", "CHAT").upper()
+        raw_intent = res.get("intent", "CHAT").upper()
     except Exception as exc:
         print(f"[Warning] Master Intent Classifier Error: {exc}")
-        intent = "CHAT"
-        
+        raw_intent = "CHAT"
+
+    intent = disambiguate_compound_intent(user_query, raw_intent)
     print(f"[Master Classifier] Classified intent: '{intent}'")
-    return {"route_intent": intent}
+    return {
+        "route_intent": intent,
+        "query_type": intent
+    }
+
+# Backward compatibility alias
+master_classifier_node = classify_query_node
+
+def master_ingestion_node(state: MasterState) -> dict:
+    """Dynamically ingests or retrieves cached DuckDB (SQL) and Qdrant (RAG) stores for the session."""
+    session_id = state.get("session_id", "default_session")
+    sql_files = state.get("sql_files", [])
+    rag_files = state.get("rag_files", [])
+    intent = state.get("query_type") or state.get("route_intent")
+    
+    # If classified as CHAT, bypass ingestion entirely
+    if intent and intent.upper() == "CHAT":
+        print(f"[Master Ingestion] Query type is CHAT. Bypassing ingestion entirely for session '{session_id}'.")
+        return {
+            "duckdb_conn": None,
+            "sql_database": None,
+            "qdrant_store": None,
+            "vectorstore": None
+        }
+
+    duckdb_conn, qdrant_store = session_store_registry.get_or_create_stores(
+        session_id=session_id,
+        sql_files=sql_files,
+        rag_files=rag_files,
+        intent=intent
+    )
+        
+    return {
+        "duckdb_conn": duckdb_conn,
+        "sql_database": duckdb_conn,
+        "qdrant_store": qdrant_store,
+        "vectorstore": qdrant_store
+    }
 
 def sql_branch_node(state: MasterState) -> dict:
-    """Executes Text-to-SQL pipeline over DuckDB database."""
+    """Executes Text-to-SQL pipeline over session-isolated DuckDB database."""
     print("\n--- Executing SQL Branch ---")
+    duckdb_conn = state.get("duckdb_conn") or state.get("sql_database")
     sql_app = build_text2sql_graph()
     res = sql_app.invoke({
         "user_query": state["user_query"],
-        "retry_count": 0
+        "retry_count": 0,
+        "duckdb_conn": duckdb_conn,
+        "sql_database": duckdb_conn,
+        "db": duckdb_conn,
     })
     output = res.get("final_response") or f"Executed SQL Query:\n{res.get('generated_sql')}\nResult: {res.get('query_result')}"
     
@@ -94,9 +165,9 @@ def sql_branch_node(state: MasterState) -> dict:
     }
 
 def rag_branch_node(state: MasterState) -> dict:
-    """Executes Agentic RAG pipeline over Qdrant VectorStore."""
+    """Executes Agentic RAG pipeline over session-isolated Qdrant VectorStore."""
     print("\n--- Executing RAG Branch ---")
-    vectorstore = state.get("vectorstore")
+    vectorstore = state.get("qdrant_store") or state.get("vectorstore")
     if not vectorstore:
         return {
             "rag_output": "No document vectorstore available for RAG search.",
@@ -108,7 +179,9 @@ def rag_branch_node(state: MasterState) -> dict:
         "user_query": state["user_query"],
         "original_query": state["user_query"],
         "session_id": state.get("session_id", "default"),
-        "retry_count": 0
+        "retry_count": 0,
+        "qdrant_store": vectorstore,
+        "vectorstore": vectorstore,
     })
     
     docs = res.get("retrieved_docs") or []
@@ -122,11 +195,16 @@ def rag_branch_node(state: MasterState) -> dict:
         "retrieved_chunks": retrieved_chunks
     }
 
-def hybrid_branch_node(state: MasterState) -> dict:
-    """Executes BOTH SQL and RAG pipelines for hybrid queries."""
-    print("\n--- Executing HYBRID Branch (SQL + RAG) ---")
-    sql_res = sql_branch_node(state)
-    rag_res = rag_branch_node(state)
+def execute_sql_branch(state: MasterState) -> dict:
+    """Executes the SQL branch with an isolated copy of state."""
+    return sql_branch_node(state)
+
+def execute_rag_branch(state: MasterState) -> dict:
+    """Executes the RAG branch with an isolated copy of state."""
+    return rag_branch_node(state)
+
+def combine_hybrid_results(sql_res: dict, rag_res: dict) -> dict:
+    """Combines branch outputs into a unified dictionary."""
     return {
         "sql_output": sql_res.get("sql_output"),
         "generated_sql": sql_res.get("generated_sql"),
@@ -134,6 +212,30 @@ def hybrid_branch_node(state: MasterState) -> dict:
         "rag_output": rag_res.get("rag_output"),
         "retrieved_chunks": rag_res.get("retrieved_chunks", []),
     }
+
+def hybrid_branch_node(state: MasterState) -> dict:
+    """Executes BOTH SQL and RAG pipelines concurrently using a thread pool with isolated sub-queries."""
+    print("\n--- Executing HYBRID Branch (SQL + RAG) Concurrently ---")
+    user_query = state.get("user_query", "")
+
+    # Fix 1: Decompose compound hybrid query so SQL and RAG branches receive focused, isolated sub-queries
+    db_question, doc_question = decompose_hybrid_query(user_query)
+
+    # Pass isolated copies of state with focused sub-queries to prevent cross-intent pollution
+    sql_state = dict(state)
+    sql_state["user_query"] = db_question
+    
+    rag_state = dict(state)
+    rag_state["user_query"] = doc_question
+    
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
+        sql_future = executor.submit(execute_sql_branch, sql_state)
+        rag_future = executor.submit(execute_rag_branch, rag_state)
+        
+        sql_res = sql_future.result()
+        rag_res = rag_future.result()
+        
+    return combine_hybrid_results(sql_res, rag_res)
 
 def chat_node(state: MasterState) -> dict:
     """Generates a conversational chat response."""

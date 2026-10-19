@@ -110,7 +110,7 @@ CHUNK_OVERLAP=100
 TOP_K=5
 ```
 
-> A sample configuration is provided in `.env.example`.
+A sample configuration is provided in `.env.example`.
 
 ---
 

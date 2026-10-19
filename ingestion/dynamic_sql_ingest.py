@@ -1,6 +1,7 @@
 import os
 import re
 from sqlalchemy import create_engine, text
+from sqlalchemy.pool import StaticPool
 from langchain_community.utilities import SQLDatabase
 
 def _clean_table_name(file_path: str) -> str:
@@ -13,9 +14,14 @@ def _clean_table_name(file_path: str) -> str:
 def create_dynamic_duckdb(file_paths: list[str]) -> SQLDatabase:
     """
     Ingests CSV files into an in-memory DuckDB database using DuckDB's native read_csv_auto()
-    and returns a LangChain SQLDatabase instance.
+    and returns a LangChain SQLDatabase instance. Uses StaticPool so connection handles
+    are shared across worker threads in parallel executions.
     """
-    engine = create_engine("duckdb:///:memory:", echo=False)
+    engine = create_engine(
+        "duckdb:///:memory:",
+        echo=False,
+        poolclass=StaticPool
+    )
 
     with engine.begin() as conn:
         for path in file_paths:
@@ -24,9 +30,9 @@ def create_dynamic_duckdb(file_paths: list[str]) -> SQLDatabase:
                 continue
             
             table_name = _clean_table_name(path)
-            escaped_path = path.replace("'", "''")
+            normalized_path = os.path.abspath(path).replace("\\", "/").replace("'", "''")
             try:
-                conn.execute(text(f"CREATE TABLE {table_name} AS SELECT * FROM read_csv_auto('{escaped_path}');"))
+                conn.execute(text(f"CREATE TABLE {table_name} AS SELECT * FROM read_csv_auto('{normalized_path}');"))
                 print(f"[DuckDB Dynamic Ingest] Ingested table '{table_name}' from {path}")
             except Exception as exc:
                 print(f"[Error] Failed to ingest {path} into DuckDB table '{table_name}': {exc}")

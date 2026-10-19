@@ -7,6 +7,7 @@ from pydantic import BaseModel
 import uvicorn
 
 from hybrid_fusion.graph import build_master_fusion_graph
+from ingestion.registry import session_store_registry
 
 app = FastAPI(title="Hybrid Fusion AI Backend", version="1.0.0")
 
@@ -79,6 +80,7 @@ async def reset_session(session_id: Optional[str] = None, payload: Optional[dict
         shutil.rmtree(session_dir, ignore_errors=True)
     if target_id in session_store:
         del session_store[target_id]
+    session_store_registry.invalidate(target_id)
     print(f"[Reset] Cleared session '{target_id}' files and cache.")
     return {"status": "cleared", "session_id": target_id}
 
@@ -99,6 +101,7 @@ async def delete_session_file(session_id: str, filename: str):
         session_store[session_id]["rag_files"] = [
             f for f in session_store[session_id].get("rag_files", []) if os.path.basename(f) != filename
         ]
+    session_store_registry.invalidate(session_id)
     print(f"[Delete] Removed '{filename}' from session '{session_id}'.")
     return {"status": "deleted", "filename": filename}
 

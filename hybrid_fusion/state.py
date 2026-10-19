@@ -9,8 +9,11 @@ class MasterState(TypedDict):
     
     # Classification & Ingestion Artifacts
     route_intent: Optional[str]  # "SQL", "RAG", "HYBRID", "CHAT"
-    sql_database: Optional[Any]
-    vectorstore: Optional[Any]
+    query_type: Optional[str]    # Alias for route_intent
+    duckdb_conn: Optional[Any]   # Session-isolated DuckDB connection / SQLDatabase
+    sql_database: Optional[Any]  # Alias for duckdb_conn
+    qdrant_store: Optional[Any]  # Session-isolated Qdrant vector store
+    vectorstore: Optional[Any]   # Alias for qdrant_store
     
     # Branch Outputs
     sql_output: Optional[str]

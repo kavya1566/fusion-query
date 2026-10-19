@@ -69,10 +69,12 @@ def query_rewriter_node(state: RAGState) -> dict:
     query = state.get("user_query", "")
     
     prompt = ChatPromptTemplate.from_template(
-        "You are a search query optimizer. The current query failed to retrieve relevant documents.\n"
-        "Rewrite the query to make it clearer, more specific, and better suited for vector similarity search.\n\n"
-        "Original Query: '{query}'\n\n"
-        "Return ONLY the rewritten search query text without markdown quotes or explanation."
+       "You are a search query optimizer. The current query failed to retrieve relevant documents "
+    "for vector similarity search.\n\n"
+    "Original Query: '{query}'\n\n"
+    "Rewrite the query to make it clearer, more specific, and better suited "
+    "for vector similarity search.\n\n"
+    "Return ONLY the rewritten search query text without markdown quotes or explanation."
     )
     chain = prompt | llm_text
     res = chain.invoke({"query": query})
